@@ -155,6 +155,37 @@
         }
       }
 
+      // --- Liquidity + accuracy gates (match the VM scanner exactly) ---
+      // Liquidity (every timeframe): daily volume >= 100,000 shares AND
+      // value traded (volume x close) >= Rs 5,000,000. Missing volume/close
+      // fails, never guessed. Accuracy (Daily only): the gap between the two
+      // averages is >= 1.0% of close AND the close sits on the trend side of
+      // its 50-day average (BUY above, SELL below). Missing values fail.
+      // Applied AFTER detection, BEFORE a setup is listed. The gap uses the
+      // averages rounded to 2dp, exactly like the VM scanner.
+      var MIN_VOLUME = 100000, MIN_VALUE_TRADED = 5000000, MIN_GAP_PCT = 1.0;
+      function gapPctOf(rec) {
+        return Math.abs(Math.round(rec.e9 * 100) / 100 - Math.round(rec.e26 * 100) / 100) / rec.p * 100;
+      }
+      function passesLiquidity(liq) {
+        if (!liq || typeof liq.v !== "number" || typeof liq.p !== "number" || !liq.p) return false;
+        return liq.v >= MIN_VOLUME && liq.v * liq.p >= MIN_VALUE_TRADED;
+      }
+      function passesAccuracy(rec, side) {
+        if (typeof rec.e9 !== "number" || typeof rec.e26 !== "number" || typeof rec.p !== "number" || !rec.p || typeof rec.sma50 !== "number") return false;
+        if (gapPctOf(rec) < MIN_GAP_PCT) return false;
+        return side === "BUY" ? rec.p > rec.sma50 : rec.p < rec.sma50;
+      }
+      function gatePass(rec, side, dailyMap) {
+        // Liquidity is always judged on DAILY activity. On a Daily scan the
+        // row itself is daily; on a Weekly scan the weekly bar's volume is
+        // a week's worth, so the daily snapshot fetched alongside is used.
+        var liq = (curTF === "1D") ? rec : (dailyMap ? dailyMap[rec.s] : null);
+        if (!passesLiquidity(liq)) return false;
+        if (curTF === "1D" && !passesAccuracy(rec, side)) return false;
+        return true;
+      }
+
       // --- Enhanced paginated fetch: fetches ALL pages so no stock is missed ---
       function fetchPage(suffix, start, end) {
         var columns = ["name", "close", "change", "volume", "EMA9" + suffix, "EMA26" + suffix];
@@ -165,6 +196,8 @@
         columns.push("EMA9[1]" + suffix, "EMA26[1]" + suffix);
         // ATR for this timeframe — used by the stock detail window's suggested levels
         columns.push("ATR" + suffix);
+        // 50-day average for this timeframe — used by the Daily accuracy gate
+        columns.push("SMA50" + suffix);
         var body = JSON.stringify({
           symbols: { query: { types: ["stock"] }, tickers: [] },
           columns: columns,
@@ -238,8 +271,25 @@
         document.getElementById("scanBtnText").textContent = "Scanning…";
         setStatus("Fetching live data from TradingView — scanning the full PSX universe in pages so no stock is missed…", "");
         var suf = TF_SUFFIX[curTF];
-        fetchAllStocks(suf).then(function (data) {
-          onScanData(data);
+        var job;
+        if (curTF === "1W") {
+          // Weekly signals are gated on daily activity, so fetch the daily
+          // snapshot first and carry its volume/close alongside the scan.
+          job = fetchAllStocks("").then(function (daily) {
+            var dailyMap = {};
+            (daily.data || []).forEach(function (row) {
+              var sym = (row.s || "").split(":")[1];
+              if (!sym || dailyMap[sym]) return;
+              var d = row.d || [];
+              dailyMap[sym] = { v: numOr(d[3], 0), p: numOr(d[1], 0) };
+            });
+            return fetchAllStocks(suf).then(function (data) { return { data: data, dailyMap: dailyMap }; });
+          });
+        } else {
+          job = fetchAllStocks(suf).then(function (data) { return { data: data, dailyMap: null }; });
+        }
+        job.then(function (res) {
+          onScanData(res.data, res.dailyMap);
         }).catch(function () {
           setStatus("Live scan failed — please check your internet connection and tap Run Scan again. The last available scan is shown below.", "err");
         }).then(function () {
@@ -249,14 +299,14 @@
         });
       }
 
-      function onScanData(data) {
+      function onScanData(data, dailyMap) {
         var rows = data.data || [];
         var snap = {}, withEma = 0, bull = 0, bear = 0;
         rows.forEach(function (row) {
           var sym = (row.s || "").split(":")[1];
           if (!sym) return;
           var d = row.d || [];
-          var rec = { s: sym, p: numOr(d[1], 0), c: numOr(d[2], 0), v: numOr(d[3], 0), e9: d[4], e26: d[5], pe9: d[6], pe26: d[7], atr: d[8] };
+          var rec = { s: sym, p: numOr(d[1], 0), c: numOr(d[2], 0), v: numOr(d[3], 0), e9: d[4], e26: d[5], pe9: d[6], pe26: d[7], atr: d[8], sma50: d[9] };
           // Keep the record with EMA data if duplicate appears
           if (!snap[sym] || (typeof rec.e9==="number" && typeof snap[sym].e9!=="number")) snap[sym] = rec;
         });
@@ -275,7 +325,7 @@
         var prov = isProvisional(p);
         var tLabel = timeLabel(p);
         var base = (curTF === "1D") ? BASELINE_1D : sessionBase[curTF];
-        var buy = [], sell = [], baselineOnly = false;
+        var buy = [], sell = [], baselineOnly = false, filtered = 0;
 
         function currentSigns() {
           var m = {};
@@ -309,8 +359,8 @@
             else prev = base ? base[sym] : undefined;
             if (prev === undefined || prev === null || prev === 0) return;
             var today = sgn(r.e9 - r.e26);
-            if (prev < 0 && today > 0) buy.push(r);
-            else if (prev > 0 && today < 0) sell.push(r);
+            if (prev < 0 && today > 0) { if (gatePass(r, "BUY", dailyMap)) buy.push(r); else filtered++; }
+            else if (prev > 0 && today < 0) { if (gatePass(r, "SELL", dailyMap)) sell.push(r); else filtered++; }
           });
           if (curTF !== "1D") sessionBase[curTF] = currentSigns();
         }
@@ -338,7 +388,7 @@
         if (baselineOnly) {
           setStatus("Live scan complete — " + fmtNum(fetchedCount) + " stocks fetched (" + fmtNum(total) + " in universe). " + TF_LABEL[curTF] + " baseline is set; setups will appear from the next scan.", "ok");
         } else {
-          setStatus("Live scan complete — " + buy.length + " BUY and " + sell.length + " SELL setups found" + (curTF !== "1D" ? " (newly formed on the latest " + TF_LABEL[curTF] + " bar)" : "") + " · " + fmtNum(fetchedCount) + "/" + fmtNum(total) + " stocks fetched · " + tLabel + (prov ? " · Provisional (market is open)" : " · Final values"), "ok");
+          setStatus("Live scan complete — " + buy.length + " BUY and " + sell.length + " SELL setups found" + (filtered ? " · " + filtered + " not shown (low activity)" : "") + (curTF !== "1D" ? " (newly formed on the latest " + TF_LABEL[curTF] + " bar)" : "") + " · " + fmtNum(fetchedCount) + "/" + fmtNum(total) + " stocks fetched · " + tLabel + (prov ? " · Provisional (market is open)" : " · Final values"), "ok");
         }
       }
 
@@ -418,6 +468,31 @@
         document.getElementById("vCurr").textContent = curr>0 ? "Fast Avg ABOVE Slow Avg" : (curr<0 ? "Fast Avg BELOW Slow Avg" : "Fast Avg = Slow Avg");
         document.getElementById("vPrev").textContent = prev===null ? "No baseline" : (prev>0 ? "Fast Avg was ABOVE" : (prev<0 ? "Fast Avg was BELOW" : "Equal"));
 
+        // Fresh setups pass the same gates as a full scan: activity first,
+        // then (Daily only) the quality bar. A fresh move that fails a gate
+        // is shown as NO SETUP, not as a setup. Trend-only states below are
+        // not setups and are left unchanged.
+        var freshSide = (prev !== null && prev < 0 && curr > 0) ? "BUY" : (prev !== null && prev > 0 && curr < 0) ? "SELL" : null;
+        if (freshSide) {
+          var gateFail = null;
+          if (!passesLiquidity(rec)) gateFail = "low";
+          else if (curTF === "1D" && !passesAccuracy(rec, freshSide)) gateFail = "quality";
+          if (gateFail) {
+            var gbox = document.getElementById("verdictBox");
+            gbox.className = "verdict neutral";
+            document.getElementById("vLabel").textContent = "No Fresh Setup · " + TF_LABEL[curTF];
+            document.getElementById("vTitle").textContent = "NO SETUP";
+            document.getElementById("vDesc").textContent = gateFail === "low"
+              ? sym + " showed a fresh " + (freshSide === "BUY" ? "upward" : "downward") + " move, but its trading activity is too low right now, so it is not listed as a setup."
+              : sym + " showed a fresh " + (freshSide === "BUY" ? "upward" : "downward") + " move, but it did not meet the quality bar for a fresh setup.";
+            manualDetail = null;
+            document.getElementById("manualDetailBtn").style.display = "none";
+            gbox.classList.remove("has-detail");
+            manualResult.classList.add("show");
+            return;
+          }
+        }
+
         var box = document.getElementById("verdictBox");
         var dSide = null;
         if (prev !== null && prev < 0 && curr > 0) {
@@ -461,6 +536,7 @@
         var cols = ["name", "close", "change", "volume", "EMA9" + suf, "EMA26" + suf];
         cols.push("EMA9[1]" + suf, "EMA26[1]" + suf);
         cols.push("ATR" + suf);
+        cols.push("SMA50" + suf);
         var body = JSON.stringify({
           symbols: { tickers: ["PSX:" + sym], query: { types: [] } },
           columns: cols,
@@ -496,13 +572,13 @@
             var sym = (row.s||"").split(":")[1];
             if (sym === raw) {
               var d = row.d||[];
-              found = { s: sym, p: numOr(d[1],0), c: numOr(d[2],0), v: numOr(d[3],0), e9: d[4], e26: d[5], pe9: d[6], pe26: d[7], atr: d[8] };
+              found = { s: sym, p: numOr(d[1],0), c: numOr(d[2],0), v: numOr(d[3],0), e9: d[4], e26: d[5], pe9: d[6], pe26: d[7], atr: d[8], sma50: d[9] };
             }
           });
           if (!found && rows.length) {
             var d0 = rows[0].d||[];
             var s0 = (rows[0].s||"").split(":")[1];
-            if (s0) found = { s: s0, p: numOr(d0[1],0), c: numOr(d0[2],0), v: numOr(d0[3],0), e9: d0[4], e26: d0[5], pe9: d0[6], pe26: d0[7], atr: d0[8] };
+            if (s0) found = { s: s0, p: numOr(d0[1],0), c: numOr(d0[2],0), v: numOr(d0[3],0), e9: d0[4], e26: d0[5], pe9: d0[6], pe26: d0[7], atr: d0[8], sma50: d0[9] };
           }
           if (!found) {
             // Fallback to last scan cache
